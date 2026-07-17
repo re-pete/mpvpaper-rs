@@ -33,6 +33,16 @@ See `DESIGN.md` for the full architecture rationale.
 - **calloop `PingSource`**: `type Ret = ()` — the `insert_source` callback returns `()`
   not `Result<PostAction, _>`.
 
+- **Occlusion detection uses `wayland-protocols-wlr` directly, not sctk**: `smithay-client-toolkit
+  0.20` only wraps `ext_foreign_toplevel_list_v1` (title/app_id/identifier — no state, no
+  output association). Fullscreen state and per-output visibility require the older/richer
+  `zwlr_foreign_toplevel_manager_v1`, which sctk doesn't wrap. Bound and dispatched by hand
+  in `main.rs` (`Dispatch<ZwlrForeignToplevelManagerV1, ()>` /
+  `Dispatch<ZwlrForeignToplevelHandleV1, ()>`), including a manual `event_created_child!` for
+  the manager's `toplevel` event (opcode 0, the only new_id-producing event on that interface).
+  Not all compositors implement it — KWin doesn't (`globals.bind(...).ok()` degrades to `None`
+  and occlusion detection just never fires; verified live against a KWin session).
+
 ## Render flow
 
 1. `configure` (first time) → create `WlEglSurface` + `egl::Surface` → `render_output()`
@@ -61,9 +71,19 @@ fn egl_get_proc_address(_: &(), name: &str) -> *mut c_void {
 
 `transmute` is required — Rust does not allow direct cast from function pointer to `*mut c_void`.
 
+## Runtime control (signals)
+
+- `SIGUSR1` — toggle manual pause/resume
+- `SIGUSR2` — toggle fullscreen occlusion detection
+- `SIGTERM` / `SIGINT` — stop and exit
+
+Both toggles funnel through `AppState::update_pause_state()`, which ORs the manual
+override with occlusion state so they can't fight each other. Occlusion only pauses
+playback when *every* tracked output is covered — relevant for `ALL` mode, where one
+mpv instance mirrors across multiple outputs and one covered monitor shouldn't stop
+the others.
+
 ## MVP scope (not yet implemented)
 
-- `mpvpaper-holder` companion binary (auto-stop on occlusion/minimise)
-- `--auto-pause` / `--auto-stop`
 - `--slideshow`
 - `--fork` (daemonise)

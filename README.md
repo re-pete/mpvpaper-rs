@@ -44,6 +44,23 @@ mpvpaper-rs [OPTIONS] <OUTPUT> <MEDIA>
 | `-v, --verbose` | Print selected output name on startup |
 | `-h, --help` | Show help |
 
+## Runtime control
+
+The process auto-pauses when every output it's rendering to is covered by a fullscreen
+window (detected via `zwlr_foreign_toplevel_manager_v1`; compositors that don't implement
+that protocol, e.g. KWin, simply never trigger it). It also responds to signals:
+
+| Signal | Effect |
+|--------|--------|
+| `SIGUSR1` | Toggle manual pause/resume |
+| `SIGUSR2` | Toggle fullscreen occlusion detection on/off |
+| `SIGTERM` / `SIGINT` | Stop and exit |
+
+```bash
+kill -USR1 $(pgrep -f "mpvpaper-rs DP-2")   # pause/resume
+kill -USR2 $(pgrep -f "mpvpaper-rs DP-2")   # toggle occlusion detection
+```
+
 ## Examples
 
 ```bash

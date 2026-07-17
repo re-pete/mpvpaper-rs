@@ -47,18 +47,32 @@ compositor vsync.
 `khronos_egl::Surface` is `Copy`, so it can be extracted from `self` before a mutable
 borrow, sidestepping borrow-checker conflicts in `render_output`.
 
+**Fullscreen occlusion via `zwlr_foreign_toplevel_manager_v1`**
+sctk only wraps the newer `ext_foreign_toplevel_list_v1` (no state, no per-output
+visibility), so the wlr protocol is bound and dispatched by hand from
+`wayland-protocols-wlr`. Each toplevel reports its fullscreen state and which outputs
+it's visible on; an output is treated as occluded if any fullscreen toplevel is on it.
+This is a coarse proxy, not true pixel occlusion — Wayland exposes no window stacking,
+geometry, or transparency to clients, so a transparent fullscreen window still counts
+as occluding. Some compositors (KWin) don't implement this protocol at all; the bind
+fails gracefully and occlusion detection simply never fires.
+
 ## Data model
 
 ```
 AppState
-├── registry_state: RegistryState      (sctk global registry)
-├── output_state:   OutputState        (tracks wl_output globals)
-├── compositor:     CompositorState    (wl_compositor)
-├── layer_shell:    LayerShell         (zwlr_layer_shell_v1)
-├── outputs:        Vec<Output>        (one per matched monitor)
-├── egl:            EglState           (display, context, config — all Copy)
-├── mpv:            &'static Mpv       (kept alive; render_ctx borrows it)
-└── render_ctx:     Option<RenderContext<'static>>
+├── registry_state:    RegistryState      (sctk global registry)
+├── output_state:       OutputState        (tracks wl_output globals)
+├── compositor:         CompositorState    (wl_compositor)
+├── layer_shell:        LayerShell         (zwlr_layer_shell_v1)
+├── toplevel_manager:    Option<ZwlrForeignToplevelManagerV1>  (None if unsupported)
+├── outputs:            Vec<Output>        (one per matched monitor)
+├── toplevels:           HashMap<ObjectId, ToplevelState>      (fullscreen + outputs)
+├── occlusion_enabled:  bool               (toggled by SIGUSR2)
+├── user_paused:        bool               (toggled by SIGUSR1)
+├── egl:                EglState           (display, context, config — all Copy)
+├── mpv:                &'static Mpv       (kept alive; render_ctx borrows it)
+└── render_ctx:          Option<RenderContext<'static>>
 
 Output
 ├── wl_output:      WlOutput
@@ -69,6 +83,10 @@ Output
 ├── scale:          i32                (HiDPI factor)
 ├── frame_pending:  bool               (waiting for compositor frame callback)
 └── redraw_needed:  bool               (mpv produced a frame while we were waiting)
+
+ToplevelState
+├── fullscreen: bool
+└── outputs:    HashSet<ObjectId>      (wl_output ids this toplevel is visible on)
 ```
 
 ## Event flow
@@ -84,6 +102,13 @@ mpv thread
 calloop event loop
   └─ PingSource fires   →  render_ctx.update(), then render all outputs
                            (or set redraw_needed if frame_pending)
+  └─ Signals fires      →  SIGTERM/SIGINT exit; SIGUSR1/SIGUSR2 flip user_paused /
+                           occlusion_enabled → update_pause_state()
+
+zwlr_foreign_toplevel_manager_v1
+  └─ toplevel state/output_enter/output_leave/done/closed
+                        →  update toplevels map → update_pause_state()
+                           (pauses mpv only when every tracked output is occluded)
 ```
 
 ## MVP scope
@@ -94,10 +119,10 @@ Included:
 - `-l layer` (background / bottom / top / overlay)
 - `-v` verbose
 - `-d` list available outputs
+- Per-output fullscreen occlusion auto-pause
+- `SIGUSR1`/`SIGUSR2`/`SIGTERM`/`SIGINT` runtime control (see README)
 
 Excluded (possible future work):
-- `mpvpaper-holder` companion binary (auto-stop on occlusion)
-- `--auto-pause` / `--auto-stop`
 - `--slideshow`
 - `--fork`
 
