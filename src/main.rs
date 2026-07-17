@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 
 use calloop::signals::{Signal, Signals};
@@ -23,11 +24,16 @@ use smithay_client_toolkit::{
     },
 };
 use wayland_client::{
-    Connection, Proxy, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
+    backend::ObjectId,
     globals::registry_queue_init,
     protocol::{wl_output, wl_surface},
 };
 use wayland_egl::WlEglSurface;
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+};
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -132,6 +138,20 @@ struct Output {
     redraw_needed: bool,
 }
 
+// ── Fullscreen occlusion tracking ────────────────────────────────────────────
+//
+// zwlr_foreign_toplevel_manager_v1 reports every toplevel window compositor-wide,
+// each carrying its own fullscreen flag and the set of outputs it's currently
+// visible on. An output counts as occluded if any fullscreen toplevel is on it —
+// this is a coarse proxy for "nothing is visible," not true pixel occlusion
+// (Wayland exposes no window stacking/geometry/transparency to clients).
+
+#[derive(Default)]
+struct ToplevelState {
+    fullscreen: bool,
+    outputs: HashSet<ObjectId>,
+}
+
 // ── App state ─────────────────────────────────────────────────────────────────
 
 #[allow(dead_code)]
@@ -140,12 +160,17 @@ struct AppState {
     output_state: OutputState,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
 
     outputs: Vec<Output>,
     monitor: String,
     surface_layer: Layer,
     show_outputs: bool,
     verbose: bool,
+
+    toplevels: HashMap<ObjectId, ToplevelState>,
+    occlusion_enabled: bool,
+    user_paused: bool,
 
     egl: EglState,
     mpv: &'static Mpv,
@@ -185,6 +210,28 @@ impl AppState {
 
         egl::API.swap_buffers(egl_display, egl_surface).expect("swap_buffers failed");
         self.outputs[idx].redraw_needed = false;
+    }
+
+    /// Recompute pause state from manual override + occlusion, and apply it to mpv.
+    ///
+    /// Occlusion only applies when *every* tracked output is covered by a fullscreen
+    /// toplevel — a single mpv instance can be mirrored across multiple outputs
+    /// (`ALL`), so one covered monitor shouldn't stop playback on the others.
+    fn update_pause_state(&mut self) {
+        let occluded = self.occlusion_enabled
+            && !self.outputs.is_empty()
+            && self.outputs.iter().all(|o| {
+                let id = o.wl_output.id();
+                self.toplevels.values().any(|t| t.fullscreen && t.outputs.contains(&id))
+            });
+        let should_pause = self.user_paused || occluded;
+        let _ = self.mpv.set_property("pause", should_pause);
+        if self.verbose {
+            eprintln!(
+                "[mpvpaper] pause={should_pause} (manual={} occluded={occluded})",
+                self.user_paused
+            );
+        }
     }
 
     fn output_info_matches(&self, info: &OutputInfo) -> bool {
@@ -454,6 +501,69 @@ delegate_output!(AppState);
 delegate_layer!(AppState);
 delegate_registry!(AppState);
 
+// ── zwlr_foreign_toplevel_management (occlusion detection) ────────────────────
+// Not wrapped by smithay-client-toolkit, so dispatched by hand against the raw
+// bindings from wayland-protocols-wlr.
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            state.toplevels.insert(toplevel.id(), ToplevelState::default());
+        }
+    }
+
+    wayland_client::event_created_child!(AppState, ZwlrForeignToplevelManagerV1, [
+        0 => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id();
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
+                state.toplevels.entry(id).or_default().outputs.insert(output.id());
+                state.update_pause_state();
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
+                if let Some(t) = state.toplevels.get_mut(&id) {
+                    t.outputs.remove(&output.id());
+                }
+                state.update_pause_state();
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
+                let fullscreen = raw
+                    .chunks_exact(4)
+                    .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == 3);
+                state.toplevels.entry(id).or_default().fullscreen = fullscreen;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Done => {
+                state.update_pause_state();
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                state.toplevels.remove(&id);
+                proxy.destroy();
+                state.update_pause_state();
+            }
+            _ => {}
+        }
+    }
+}
+
 // ── main ─────────────────────────────────────────────────────────────────────
 
 fn main() -> anyhow::Result<()> {
@@ -473,6 +583,14 @@ fn main() -> anyhow::Result<()> {
         .expect("zwlr_layer_shell_v1 not available — is your compositor wlroots-based?");
     let output_state = OutputState::new(&globals, &qh);
     let registry_state = RegistryState::new(&globals);
+    let toplevel_manager = globals
+        .bind::<ZwlrForeignToplevelManagerV1, AppState, ()>(&qh, 1..=3, ())
+        .ok();
+    if toplevel_manager.is_none() && args.verbose {
+        eprintln!(
+            "[mpvpaper] zwlr_foreign_toplevel_management not available; occlusion detection disabled"
+        );
+    }
 
     // ── EGL ───────────────────────────────────────────────────────────────────
     // Wayland display pointer is needed for EGL and for the mpv render context
@@ -545,11 +663,15 @@ fn main() -> anyhow::Result<()> {
         output_state,
         compositor,
         layer_shell,
+        toplevel_manager,
         outputs: Vec::new(),
         monitor: args.output.clone(),
         surface_layer,
         show_outputs: args.show_outputs,
         verbose: args.verbose,
+        toplevels: HashMap::new(),
+        occlusion_enabled: true,
+        user_paused: false,
         egl,
         mpv,
         render_ctx: None, // set below after ping setup
