@@ -598,12 +598,20 @@ fn main() -> anyhow::Result<()> {
     let egl = init_egl(display_ptr);
 
     // ── Signal handling ───────────────────────────────────────────────────────
-    // Block SIGTERM/SIGINT NOW, before libmpv spawns its worker threads.
-    // Threads inherit the signal mask of their parent, so libmpv's threads will
-    // also have these signals blocked — preventing libmpv's own signal handlers
-    // from firing. The signals are consumed by calloop's signalfd instead.
-    let sig_source = Signals::new(&[Signal::SIGTERM, Signal::SIGINT])
-        .expect("Failed to block signals");
+    // Block these signals NOW, before libmpv spawns its worker threads. Threads
+    // inherit the signal mask of their parent, so libmpv's threads will also have
+    // them blocked — preventing libmpv's own signal handlers from firing. The
+    // signals are consumed by calloop's signalfd instead.
+    //   SIGTERM/SIGINT → stop/kill (2c)
+    //   SIGUSR1        → toggle manual pause/resume (2a)
+    //   SIGUSR2        → toggle occlusion detection (2b)
+    let sig_source = Signals::new(&[
+        Signal::SIGTERM,
+        Signal::SIGINT,
+        Signal::SIGUSR1,
+        Signal::SIGUSR2,
+    ])
+    .expect("Failed to block signals");
 
     // ── mpv ───────────────────────────────────────────────────────────────────
     // Box::leak gives us &'static Mpv so RenderContext<'static> can live in AppState
@@ -734,7 +742,27 @@ fn main() -> anyhow::Result<()> {
         .expect("Failed to insert ping source");
 
     loop_handle
-        .insert_source(sig_source, |_, _, _| std::process::exit(0))
+        .insert_source(sig_source, |event, _, state| match event.signal() {
+            Signal::SIGTERM | Signal::SIGINT => std::process::exit(0),
+            Signal::SIGUSR1 => {
+                state.user_paused = !state.user_paused;
+                if state.verbose {
+                    eprintln!("[mpvpaper] SIGUSR1: manual pause -> {}", state.user_paused);
+                }
+                state.update_pause_state();
+            }
+            Signal::SIGUSR2 => {
+                state.occlusion_enabled = !state.occlusion_enabled;
+                if state.verbose {
+                    eprintln!(
+                        "[mpvpaper] SIGUSR2: occlusion detection -> {}",
+                        state.occlusion_enabled
+                    );
+                }
+                state.update_pause_state();
+            }
+            _ => {}
+        })
         .expect("Failed to insert signal source");
 
     WaylandSource::new(conn, eq)
