@@ -115,7 +115,7 @@ zwlr_foreign_toplevel_manager_v1
 
 Included:
 - Play a video, image, or URL on a named output or `ALL`
-- `-o "mpv options"` forwarding via temp config file
+- `-o "mpv options"` forwarding via a private temp config file (shell-style quoting, repeatable)
 - `-l layer` (background / bottom / top / overlay)
 - `-v` verbose
 - `-d` list available outputs

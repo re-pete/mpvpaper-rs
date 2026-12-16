@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 
+use anyhow::Context;
+
 use calloop::signals::{Signal, Signals};
 use calloop_wayland_source::WaylandSource;
 use clap::Parser;
@@ -52,9 +54,10 @@ struct Args {
     #[arg(long, value_name = "FILE", conflicts_with = "video")]
     playlist: Option<String>,
 
-    /// Forward options to mpv (quote the whole string: -o "loop no-audio")
-    #[arg(short = 'o', long)]
-    mpv_options: Option<String>,
+    /// Forward options to mpv: -o "loop no-audio". Shell-style quoting keeps
+    /// spaces in a value (-o 'title="my wallpaper"'); may be repeated
+    #[arg(short = 'o', long, value_name = "OPTS", allow_hyphen_values = true)]
+    mpv_options: Vec<String>,
 
     /// Shell layer to use
     #[arg(short = 'l', long, default_value = "background")]
@@ -67,6 +70,56 @@ struct Args {
     /// Enable verbose output
     #[arg(short = 'v', long)]
     verbose: bool,
+}
+
+// ── mpv option forwarding ─────────────────────────────────────────────────────
+//
+// Options go through an mpv config file rather than `set_option`: mpv's config
+// parser understands everything its command line does (`no-audio`, bare flags,
+// a leading `--`), while `mpv_set_option` rejects e.g. `no-audio` outright.
+
+/// Turn the `-o` strings into mpv config-file lines.
+fn mpv_config_lines(opts: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for opt in opts {
+        let tokens = shlex::split(opt)
+            .with_context(|| format!("unbalanced quotes in mpv options: {opt}"))?;
+        for token in tokens {
+            let token = token.strip_prefix("--").unwrap_or(&token);
+            if token.contains('\n') {
+                anyhow::bail!("mpv option contains a newline: {token:?}");
+            }
+            // `%len%value` is mpv's length-prefixed escape: the value is taken
+            // verbatim, so spaces, quotes and '#' can't be misparsed.
+            lines.push(match token.split_once('=') {
+                Some((key, value)) => format!("{key}=%{}%{value}", value.len()),
+                None => token.to_owned(),
+            });
+        }
+    }
+    Ok(lines)
+}
+
+/// Write the config lines to a fresh private file. `create_new` refuses to
+/// follow an existing path (O_EXCL), so a pre-planted symlink can't redirect it.
+fn write_mpv_config(lines: &[String]) -> anyhow::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!("mpvpaper-rs-{}.conf", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("creating mpv config {}", path.display()))?;
+    for line in lines {
+        writeln!(file, "{line}")?;
+    }
+    Ok(path)
 }
 
 // ── EGL ───────────────────────────────────────────────────────────────────────
@@ -620,30 +673,32 @@ fn main() -> anyhow::Result<()> {
 
     // ── mpv ───────────────────────────────────────────────────────────────────
     // Box::leak gives us &'static Mpv so RenderContext<'static> can live in AppState
-    let mpv_options = args.mpv_options.clone();
+    let mpv_config = match mpv_config_lines(&args.mpv_options)? {
+        lines if lines.is_empty() => None,
+        lines => Some(write_mpv_config(&lines)?),
+    };
+    let mpv_result = Mpv::with_initializer(|init| {
+        init.set_option("input-default-bindings", "yes")?;
+        init.set_option("input-terminal", "yes")?;
+        init.set_option("terminal", "yes")?;
+        init.set_option("config", "yes")?;
+        init.set_option("background-color", "#00000000")?;
+        init.set_option("vo", "libmpv")?;
+        // Offload video decode to the GPU when a usable hwdec backend
+        // exists; mpv silently falls back to software decode otherwise.
+        // Set before the user's -o options below so `hwdec=no` can override.
+        init.set_option("hwdec", "auto")?;
+        if let Some(path) = &mpv_config {
+            init.load_config(&path.to_string_lossy())?;
+        }
+        Ok(())
+    });
+    // Remove the config file whether or not mpv accepted it
+    if let Some(path) = &mpv_config {
+        std::fs::remove_file(path).ok();
+    }
     let mpv: &'static Mpv = Box::leak(Box::new(
-        Mpv::with_initializer(|init| {
-            init.set_option("input-default-bindings", "yes")?;
-            init.set_option("input-terminal", "yes")?;
-            init.set_option("terminal", "yes")?;
-            init.set_option("config", "yes")?;
-            init.set_option("background-color", "#00000000")?;
-            init.set_option("vo", "libmpv")?;
-            // Offload video decode to the GPU when a usable hwdec backend
-            // exists; mpv silently falls back to software decode otherwise.
-            // Set before the user config below so `hwdec=no` can override.
-            init.set_option("hwdec", "auto")?;
-            // Extra mpv options forwarded via temp config file
-            if let Some(opts) = &mpv_options {
-                let path = format!("/tmp/mpvpaper-rs-{}.conf", std::process::id());
-                std::fs::write(&path, opts.replace(' ', "\n"))
-                    .expect("Failed to write mpv temp config");
-                init.load_config(&path)?;
-                std::fs::remove_file(&path).ok();
-            }
-            Ok(())
-        })
-        .expect("Failed to create mpv instance"),
+        mpv_result.context("failed to create mpv instance (check -o options)")?,
     ));
 
     // Create the OpenGL render context
@@ -790,3 +845,43 @@ fn main() -> anyhow::Result<()> {
 
 // Needed by anyhow::Result in main
 extern crate anyhow;
+
+#[cfg(test)]
+mod tests {
+    use super::mpv_config_lines;
+
+    fn lines(opts: &[&str]) -> Vec<String> {
+        let opts: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+        mpv_config_lines(&opts).unwrap()
+    }
+
+    #[test]
+    fn splits_space_separated_options() {
+        assert_eq!(lines(&["loop no-audio"]), ["loop", "no-audio"]);
+    }
+
+    #[test]
+    fn strips_leading_dashes() {
+        assert_eq!(lines(&["--loop --volume=50"]), ["loop", "volume=%2%50"]);
+    }
+
+    #[test]
+    fn quoted_value_keeps_spaces_and_specials() {
+        assert_eq!(lines(&[r#"title="my # wall""#]), ["title=%9%my # wall"]);
+    }
+
+    #[test]
+    fn repeated_flags_accumulate() {
+        assert_eq!(lines(&["loop", "title=a b"]), ["loop", "title=%1%a", "b"]);
+    }
+
+    #[test]
+    fn rejects_unbalanced_quotes() {
+        assert!(mpv_config_lines(&["title=\"oops".to_string()]).is_err());
+    }
+
+    #[test]
+    fn empty_input_yields_no_lines() {
+        assert!(lines(&[]).is_empty());
+    }
+}

@@ -39,7 +39,7 @@ mpvpaper-rs [OPTIONS] <OUTPUT> <MEDIA>
 | Flag | Description |
 |------|-------------|
 | `--playlist <FILE>` | Play an mpv playlist file instead of `<MEDIA>` |
-| `-o, --mpv-options <OPTS>` | Options forwarded to mpv (quoted string) |
+| `-o, --mpv-options <OPTS>` | Options forwarded to mpv, space-separated (`-o "loop no-audio"`). Quote values with spaces shell-style: `-o 'title="my wallpaper"'`. Repeatable |
 | `-l, --layer <LAYER>` | Shell layer: `background` (default), `bottom`, `top`, `overlay` |
 | `-d, --show-outputs` | List available outputs and exit |
 | `-v, --verbose` | Print selected output name on startup |
