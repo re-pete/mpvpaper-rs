@@ -716,6 +716,9 @@ fn main() -> anyhow::Result<()> {
         // exists; mpv silently falls back to software decode otherwise.
         // Set before the user's -o options below so `hwdec=no` can override.
         init.set_option("hwdec", "auto")?;
+        // A still image is "played" for image-display-duration (default 5s),
+        // after which mpv goes idle and we exit. A wallpaper image should stay.
+        init.set_option("image-display-duration", "inf")?;
         if let Some(path) = &mpv_config {
             init.load_config(&path.to_string_lossy())?;
         }

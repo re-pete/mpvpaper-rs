@@ -59,6 +59,8 @@ that protocol, e.g. KWin, simply never trigger it). It also responds to signals:
 
 It exits on its own when playback finishes (e.g. a video without `-o loop`) or when mpv
 quits; the exit status is non-zero if the media failed to play.
+Images stay up indefinitely (`image-display-duration=inf`); for a playlist of images
+that advances, pass e.g. `-o image-display-duration=300`.
 
 ```bash
 kill -USR1 $(pgrep -f "mpvpaper-rs DP-2")   # pause/resume
