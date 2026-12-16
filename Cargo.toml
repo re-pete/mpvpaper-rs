@@ -16,3 +16,8 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 anyhow = "1"
 shlex = "2.0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
