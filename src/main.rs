@@ -251,6 +251,9 @@ struct AppState {
     toplevels: HashMap<ObjectId, ToplevelState>,
     occlusion_enabled: bool,
     user_paused: bool,
+    /// Last pause value sent to mpv (None until the first update), so mpv is
+    /// only told, and the change only logged, when it actually flips.
+    applied_pause: Option<bool>,
 
     egl: EglState,
     mpv: &'static Mpv,
@@ -304,6 +307,10 @@ impl AppState {
     /// Occlusion only applies when *every* tracked output is covered by a fullscreen
     /// toplevel — a single mpv instance can be mirrored across multiple outputs
     /// (`ALL`), so one covered monitor shouldn't stop playback on the others.
+    ///
+    /// Only calls into mpv when the result differs from what was last applied, so
+    /// a pause toggled by hand over mpv's IPC isn't overwritten by every unrelated
+    /// window event.
     fn update_pause_state(&mut self) {
         let occluded = self.occlusion_enabled
             && !self.outputs.is_empty()
@@ -312,6 +319,10 @@ impl AppState {
                 self.toplevels.values().any(|t| t.fullscreen && t.outputs.contains(&id))
             });
         let should_pause = self.user_paused || occluded;
+        if self.applied_pause == Some(should_pause) {
+            return;
+        }
+        self.applied_pause = Some(should_pause);
         let _ = self.mpv.set_property("pause", should_pause);
         if self.verbose {
             eprintln!(
@@ -462,6 +473,7 @@ impl OutputHandler for AppState {
         output: wl_output::WlOutput,
     ) {
         self.maybe_create_output(qh, output);
+        self.update_pause_state();
     }
 
     fn update_output(
@@ -479,6 +491,7 @@ impl OutputHandler for AppState {
         output: wl_output::WlOutput,
     ) {
         self.outputs.retain(|o| o.wl_output != output);
+        self.update_pause_state();
     }
 }
 
@@ -622,13 +635,11 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppState {
         match event {
             zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
                 state.toplevels.entry(id).or_default().outputs.insert(output.id());
-                state.update_pause_state();
             }
             zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
                 if let Some(t) = state.toplevels.get_mut(&id) {
                     t.outputs.remove(&output.id());
                 }
-                state.update_pause_state();
             }
             zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
                 // `state` is a wl_array of native-endian u32 State values
@@ -637,6 +648,9 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppState {
                 });
                 state.toplevels.entry(id).or_default().fullscreen = fullscreen;
             }
+            // output_enter/output_leave/state arrive as a batch ended by `done`;
+            // acting on each one alone could briefly see a half-applied change
+            // (e.g. fullscreen on the old output) and flip pause twice.
             zwlr_foreign_toplevel_handle_v1::Event::Done => {
                 state.update_pause_state();
             }
@@ -780,6 +794,7 @@ fn main() -> anyhow::Result<()> {
         toplevels: HashMap::new(),
         occlusion_enabled: true,
         user_paused: false,
+        applied_pause: None,
         egl,
         mpv,
         render_ctx: None, // set below after ping setup

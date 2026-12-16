@@ -114,9 +114,11 @@ the outputs (Output::drop destroys each EGL surface), and exits non-zero if a fi
 failed to play.
 
 zwlr_foreign_toplevel_manager_v1
-  └─ toplevel state/output_enter/output_leave/done/closed
-                        →  update toplevels map → update_pause_state()
-                           (pauses mpv only when every tracked output is occluded)
+  └─ toplevel state/output_enter/output_leave
+                        →  update toplevels map only
+  └─ toplevel done/closed
+                        →  update_pause_state() (pauses mpv only when every tracked
+                           output is occluded; calls mpv only when the value flips)
 ```
 
 ## MVP scope
