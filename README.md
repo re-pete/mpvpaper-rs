@@ -57,6 +57,9 @@ that protocol, e.g. KWin, simply never trigger it). It also responds to signals:
 | `SIGUSR2` | Toggle fullscreen occlusion detection on/off |
 | `SIGTERM` / `SIGINT` | Stop and exit |
 
+It exits on its own when playback finishes (e.g. a video without `-o loop`) or when mpv
+quits; the exit status is non-zero if the media failed to play.
+
 ```bash
 kill -USR1 $(pgrep -f "mpvpaper-rs DP-2")   # pause/resume
 kill -USR2 $(pgrep -f "mpvpaper-rs DP-2")   # toggle occlusion detection

@@ -30,6 +30,10 @@ See `DESIGN.md` for the full architecture rationale.
   `LayerSurface: PartialEq` (safe to compare with `==`).
   `WaylandSurface` trait must be in scope for `.wl_surface()`.
 
+- **`Mpv::set_wakeup_callback` takes `&mut self`**: set it before the `Box::leak`. It only
+  signals "events queued"; drain them with `mpv.wait_event(0.0)` until `None`.
+  `wait_event` returns a failed file's `END_FILE` as `Some(Err(..))`, not `Ok(EndFile)`.
+
 - **calloop `PingSource`**: `type Ret = ()` — the `insert_source` callback returns `()`
   not `Result<PostAction, _>`.
 

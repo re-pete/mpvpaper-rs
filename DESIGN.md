@@ -97,13 +97,21 @@ Wayland compositor
   └─ frame callback     →  CompositorHandler::frame → render if redraw_needed
 
 mpv thread
-  └─ update callback    →  PingSender::ping()
+  └─ render update cb   →  PingSender::ping()          (new frame to draw)
+  └─ wakeup callback    →  second PingSender::ping()   (core events queued)
 
 calloop event loop
   └─ PingSource fires   →  render_ctx.update(), then render all outputs
                            (or set redraw_needed if frame_pending)
-  └─ Signals fires      →  SIGTERM/SIGINT exit; SIGUSR1/SIGUSR2 flip user_paused /
-                           occlusion_enabled → update_pause_state()
+  └─ mpv event ping     →  drain mpv.wait_event(0.0); stop the loop on Shutdown, or
+                           when idle-active turns true after a StartFile (playback over)
+  └─ Signals fires      →  SIGTERM/SIGINT stop the loop; SIGUSR1/SIGUSR2 flip
+                           user_paused / occlusion_enabled → update_pause_state()
+
+Shutdown: everything that ends the process goes through LoopSignal::stop(). After
+the loop returns, main() drops the render context (EGL context still current), then
+the outputs (Output::drop destroys each EGL surface), and exits non-zero if a file
+failed to play.
 
 zwlr_foreign_toplevel_manager_v1
   └─ toplevel state/output_enter/output_leave/done/closed

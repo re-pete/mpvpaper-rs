@@ -3,12 +3,14 @@ use std::ffi::c_void;
 
 use anyhow::Context;
 
+use calloop::LoopSignal;
 use calloop::signals::{Signal, Signals};
 use calloop_wayland_source::WaylandSource;
 use clap::Parser;
 use khronos_egl as egl;
 use libmpv2::{
-    Mpv,
+    Format, Mpv,
+    events::{Event, PropertyData},
     render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType},
 };
 use smithay_client_toolkit::{
@@ -255,6 +257,13 @@ struct AppState {
     render_ctx: Option<RenderContext<'static>>,
 
     qh: QueueHandle<AppState>,
+    /// Stops the calloop event loop; main() then tears down GL state and exits.
+    loop_signal: LoopSignal,
+    /// Set once mpv has started a file, so the idle state it starts in isn't
+    /// mistaken for "playback finished".
+    playback_started: bool,
+    /// A file failed to play; makes the process exit non-zero.
+    playback_failed: bool,
 }
 
 impl AppState {
@@ -485,7 +494,7 @@ impl LayerShellHandler for AppState {
     ) {
         self.outputs.retain(|o| &o.layer != layer);
         if self.outputs.is_empty() {
-            std::process::exit(0);
+            self.loop_signal.stop();
         }
     }
 
@@ -718,9 +727,16 @@ fn main() -> anyhow::Result<()> {
     if let Some(path) = &mpv_config {
         std::fs::remove_file(path).ok();
     }
-    let mpv: &'static Mpv = Box::leak(Box::new(
-        mpv_result.context("failed to create mpv instance (check -o options)")?,
-    ));
+    let mut mpv = mpv_result.context("failed to create mpv instance (check -o options)")?;
+
+    // mpv core events (file started/ended, idle, shutdown) wake the event loop
+    // through a second ping; `set_wakeup_callback` needs `&mut`, so before the leak.
+    let (mpv_event_sender, mpv_event_source) = calloop::ping::make_ping()?;
+    mpv.set_wakeup_callback(move || mpv_event_sender.ping());
+    // Playback is over once mpv goes idle after having played something: the
+    // file ended without `loop`, or every playlist entry failed.
+    mpv.observe_property("idle-active", Format::Flag, 0)?;
+    let mpv: &'static Mpv = Box::leak(Box::new(mpv));
 
     // Create the OpenGL render context
     let render_ctx: RenderContext<'static> = mpv
@@ -746,6 +762,8 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
+    let mut event_loop: calloop::EventLoop<AppState> = calloop::EventLoop::try_new()?;
+
     // ── Build app state ───────────────────────────────────────────────────────
     let mut state = AppState {
         registry_state,
@@ -765,6 +783,9 @@ fn main() -> anyhow::Result<()> {
         mpv,
         render_ctx: None, // set below after ping setup
         qh: qh.clone(),
+        loop_signal: event_loop.get_signal(),
+        playback_started: false,
+        playback_failed: false,
     };
 
     // Two roundtrips: discover globals, then collect output info / create surfaces
@@ -793,7 +814,6 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ── calloop event loop ────────────────────────────────────────────────────
-    let mut event_loop: calloop::EventLoop<AppState> = calloop::EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
 
     // Wire up mpv render-update → ping → calloop
@@ -823,8 +843,44 @@ fn main() -> anyhow::Result<()> {
         .expect("Failed to insert ping source");
 
     loop_handle
+        .insert_source(mpv_event_source, |_, _, state| {
+            // One wakeup can cover several events: drain the queue.
+            while let Some(event) = state.mpv.wait_event(0.0) {
+                match event {
+                    Ok(Event::StartFile) => state.playback_started = true,
+                    Ok(Event::PropertyChange {
+                        name: "idle-active",
+                        change: PropertyData::Flag(true),
+                        ..
+                    }) if state.playback_started => {
+                        if state.verbose {
+                            eprintln!("[mpvpaper] mpv is idle (playback finished), exiting");
+                        }
+                        state.loop_signal.stop();
+                    }
+                    Ok(Event::Shutdown) => {
+                        if state.verbose {
+                            eprintln!("[mpvpaper] mpv shut down, exiting");
+                        }
+                        state.loop_signal.stop();
+                    }
+                    // wait_event reports a failed file as an error event; mpv
+                    // has already printed the readable reason to the terminal.
+                    Err(e) => {
+                        if state.verbose {
+                            eprintln!("[mpvpaper] mpv error event: {e:?}");
+                        }
+                        state.playback_failed = true;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        })
+        .expect("Failed to insert mpv event source");
+
+    loop_handle
         .insert_source(sig_source, |event, _, state| match event.signal() {
-            Signal::SIGTERM | Signal::SIGINT => std::process::exit(0),
+            Signal::SIGTERM | Signal::SIGINT => state.loop_signal.stop(),
             Signal::SIGUSR1 => {
                 state.user_paused = !state.user_paused;
                 if state.verbose {
@@ -858,14 +914,25 @@ fn main() -> anyhow::Result<()> {
         (None, None) => unreachable!("clap requires a video or --playlist"),
     }
 
-    // Run until the compositor closes all surfaces or mpv shuts down
-    loop {
-        event_loop.dispatch(None, &mut state)?;
-    }
-}
+    // Run until a signal, the compositor closing every surface, or mpv
+    // finishing/shutting down stops the loop.
+    event_loop.run(None, &mut state, |_| {})?;
 
-// Needed by anyhow::Result in main
-extern crate anyhow;
+    // ── Teardown ──────────────────────────────────────────────────────────────
+    // The render context frees GL objects, so it goes first, while the EGL
+    // context is still current (surfaceless). Outputs then destroy their EGL
+    // surfaces in Output::drop. mpv itself stays leaked; the process exits next.
+    egl::API
+        .make_current(state.egl.display, None, None, Some(state.egl.context))
+        .ok();
+    drop(state.render_ctx.take());
+    state.outputs.clear();
+
+    if state.playback_failed {
+        anyhow::bail!("mpv failed to play the media");
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
