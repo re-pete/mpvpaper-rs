@@ -41,7 +41,8 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 #[command(name = "mpvpaper-rs", about = "Video/image wallpaper using mpv on Wayland")]
 struct Args {
     /// Output name to use (e.g. DP-1, HDMI-A-1, ALL)
-    output: String,
+    #[arg(required_unless_present = "show_outputs")]
+    output: Option<String>,
 
     /// Video, image, or URL to display (omit when using --playlist or --show-outputs)
     #[arg(required_unless_present_any = ["playlist", "show_outputs"])]
@@ -677,7 +678,7 @@ fn main() -> anyhow::Result<()> {
         layer_shell,
         toplevel_manager,
         outputs: Vec::new(),
-        monitor: args.output.clone(),
+        monitor: args.output.clone().unwrap_or_default(),
         surface_layer,
         show_outputs: args.show_outputs,
         verbose: args.verbose,
@@ -711,7 +712,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if state.outputs.is_empty() {
-        eprintln!("No matching output found for '{}'", args.output);
+        eprintln!("No matching output found for '{}'", state.monitor);
         std::process::exit(1);
     }
 
