@@ -330,6 +330,7 @@ dependencies = [
  "smithay-client-toolkit",
  "wayland-client",
  "wayland-egl",
+ "wayland-protocols",
  "wayland-protocols-wlr",
 ]
 

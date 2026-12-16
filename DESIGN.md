@@ -47,6 +47,18 @@ compositor vsync.
 `khronos_egl::Surface` is `Copy`, so it can be extracted from `self` before a mutable
 borrow, sidestepping borrow-checker conflicts in `render_output`.
 
+**Fractional scaling via `wp_fractional_scale_v1` + `wp_viewporter`**
+On a 1.25x or 1.5x output the integer `wl_surface` scale is 2, so drawing at it means
+rendering up to ~2.6x the pixels the panel has and letting the compositor downscale.
+When the compositor offers both protocols (sctk wraps neither; bound by hand via
+`Dispatch2`), each surface gets a viewport and a fractional-scale object: the buffer is
+drawn at `buffer_size(logical, scale_120)` (rounded half away from zero, per the
+protocol), `buffer_scale` stays 1, and the viewport destination is the logical size.
+Otherwise the old integer path is used (`set_buffer_scale(n)`, buffer = logical × n), and
+the integer `scale_factor_changed` callback is ignored whenever fractional is active.
+`preferred_scale` can arrive before the first configure; size-dependent work waits for
+it (a 0x0 viewport destination is a protocol error).
+
 **Fullscreen occlusion via `zwlr_foreign_toplevel_manager_v1`**
 sctk only wraps the newer `ext_foreign_toplevel_list_v1` (no state, no per-output
 visibility), so the wlr protocol is bound and dispatched by hand from
@@ -65,14 +77,20 @@ AppState
 ├── output_state:       OutputState        (tracks wl_output globals)
 ├── compositor:         CompositorState    (wl_compositor)
 ├── layer_shell:        LayerShell         (zwlr_layer_shell_v1)
+├── fractional_scaling: Option<FractionalScaling>  (viewporter + fractional-scale manager;
+│                                                   None → integer buffer scale fallback)
 ├── toplevel_manager:    Option<ZwlrForeignToplevelManagerV1>  (None if unsupported)
 ├── outputs:            Vec<Output>        (one per matched monitor)
 ├── toplevels:           HashMap<ObjectId, ToplevelState>      (handle + fullscreen + outputs)
 ├── occlusion_enabled:  bool               (toggled by SIGUSR2)
 ├── user_paused:        bool               (toggled by SIGUSR1)
+├── applied_pause:      Option<bool>       (last value sent to mpv; skip no-op updates)
 ├── egl:                EglState           (display, context, config — all Copy)
 ├── mpv:                &'static Mpv       (kept alive; render_ctx borrows it)
-└── render_ctx:          Option<RenderContext<'static>>
+├── render_ctx:          Option<RenderContext<'static>>
+├── loop_signal:        LoopSignal         (every exit path stops the loop through this)
+├── playback_started:   bool               (idle before the first StartFile isn't "done")
+└── playback_failed:    bool               (non-zero exit status)
 
 Output
 ├── wl_output:      WlOutput
@@ -80,7 +98,9 @@ Output
 ├── egl_window:     Option<WlEglSurface>
 ├── egl_surface:    Option<egl::Surface>
 ├── size:           (u32, u32)         (logical pixels, from configure)
-├── scale:          i32                (HiDPI factor)
+├── scale_120:      u32                (scale in 120ths: 120 = 1x, 150 = 1.25x)
+├── viewport:       Option<WpViewport> (fractional mode: maps the buffer onto `size`)
+├── fractional_scale: Option<WpFractionalScaleV1>  (sends preferred_scale)
 ├── frame_pending:  bool               (waiting for compositor frame callback)
 └── redraw_needed:  bool               (mpv produced a frame while we were waiting)
 

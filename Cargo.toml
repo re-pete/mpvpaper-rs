@@ -16,6 +16,7 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 anyhow = "1"
 shlex = "2.0.1"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [profile.release]
 lto = true

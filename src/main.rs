@@ -36,6 +36,16 @@ use wayland_client::{
     protocol::{wl_output, wl_surface},
 };
 use wayland_egl::WlEglSurface;
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
+    viewporter::client::{
+        wp_viewport::{self, WpViewport},
+        wp_viewporter::{self, WpViewporter},
+    },
+};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
@@ -213,8 +223,15 @@ struct Output {
     layer: LayerSurface,
     egl_window: Option<WlEglSurface>,
     egl_surface: Option<egl::Surface>,
+    /// Logical (surface-local) size from the layer-surface configure.
     size: (u32, u32),
-    scale: i32,
+    /// Scale in 120ths (the wp_fractional_scale_v1 unit): 120 = 1x, 150 = 1.25x.
+    /// Integer-only compositors give multiples of 120.
+    scale_120: u32,
+    /// Set when the compositor supports fractional scaling: the buffer is drawn
+    /// at `buffer_size()` and the viewport maps it onto `size`.
+    viewport: Option<WpViewport>,
+    fractional_scale: Option<WpFractionalScaleV1>,
     frame_pending: bool,
     redraw_needed: bool,
     /// Kept so `Drop` can destroy `egl_surface` without access to `AppState`.
@@ -226,6 +243,12 @@ impl Drop for Output {
     /// native window it draws into) and `layer` (the wl_surface under that) go
     /// right after this returns, and an EGL surface must not outlive them.
     fn drop(&mut self) {
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
+        if let Some(fractional_scale) = self.fractional_scale.take() {
+            fractional_scale.destroy();
+        }
         let Some(surface) = self.egl_surface.take() else { return };
         // A surface that is still current is only marked for deletion, and
         // would keep pointing at the freed native window. Unbind it first,
@@ -237,6 +260,19 @@ impl Drop for Output {
         }
         egl::API.destroy_surface(self.egl_display, surface).ok();
     }
+}
+
+impl Output {
+    fn buffer_size(&self) -> (i32, i32) {
+        buffer_size(self.size, self.scale_120)
+    }
+}
+
+/// Buffer pixels for a logical size at a scale in 120ths, rounded halfway away
+/// from zero as wp_fractional_scale_v1 specifies. Exact for integer scales.
+fn buffer_size((w, h): (u32, u32), scale_120: u32) -> (i32, i32) {
+    let scaled = |v: u32| ((u64::from(v) * u64::from(scale_120) + 60) / 120) as i32;
+    (scaled(w), scaled(h))
 }
 
 // ── Fullscreen occlusion tracking ────────────────────────────────────────────
@@ -261,6 +297,9 @@ struct AppState {
     output_state: OutputState,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    /// None unless the compositor offers both wp_fractional_scale_manager_v1 and
+    /// wp_viewporter; outputs then fall back to integer wl_surface buffer scale.
+    fractional_scaling: Option<FractionalScaling>,
     /// None if the compositor lacks the protocol or has sent `finished`.
     #[allow(dead_code, reason = "held so the binding is visibly owned; events arrive via Dispatch2")]
     toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
@@ -295,10 +334,7 @@ struct AppState {
 impl AppState {
     fn render_output(&mut self, qh: &QueueHandle<AppState>, idx: usize) {
         let Some(egl_surface) = self.outputs[idx].egl_surface else { return };
-        let (w, h) = self.outputs[idx].size;
-        let scale = self.outputs[idx].scale;
-        let pw = (w * scale as u32) as i32;
-        let ph = (h * scale as u32) as i32;
+        let (pw, ph) = self.outputs[idx].buffer_size();
         let egl_display = self.egl.display;
         let egl_ctx = self.egl.context;
 
@@ -323,6 +359,64 @@ impl AppState {
 
         egl::API.swap_buffers(egl_display, egl_surface).expect("swap_buffers failed");
         self.outputs[idx].redraw_needed = false;
+    }
+
+    /// Apply the output's current logical size and scale: resize the EGL window,
+    /// point the viewport (if any) at the logical size, and redraw. Both changes
+    /// are double-buffered and land together on the commit in swap_buffers.
+    fn apply_output_size(&mut self, qh: &QueueHandle<AppState>, idx: usize) {
+        let output = &self.outputs[idx];
+        // Before the first configure there is no size yet (preferred_scale can
+        // arrive first), and a 0x0 viewport destination is a protocol error. The
+        // first configure picks up the stored scale when it creates everything.
+        if output.egl_surface.is_none() {
+            return;
+        }
+        let (pw, ph) = output.buffer_size();
+        if let Some(egl_window) = &output.egl_window {
+            egl_window.resize(pw, ph, 0, 0);
+        }
+        if let Some(viewport) = &output.viewport {
+            let (w, h) = output.size;
+            viewport.set_destination(w as i32, h as i32);
+        }
+        if self.outputs[idx].frame_pending {
+            self.outputs[idx].redraw_needed = true;
+        } else {
+            self.render_output(qh, idx);
+        }
+    }
+
+    /// New preferred scale (in 120ths) for the output owning `surface`.
+    fn set_surface_scale(
+        &mut self,
+        qh: &QueueHandle<AppState>,
+        surface: &wl_surface::WlSurface,
+        scale_120: u32,
+    ) {
+        let Some(idx) = self.outputs.iter().position(|o| o.layer.wl_surface() == surface) else {
+            return;
+        };
+        if self.outputs[idx].scale_120 == scale_120 {
+            return;
+        }
+        self.outputs[idx].scale_120 = scale_120;
+        // Without a viewport the compositor derives the surface size from the
+        // buffer via buffer_scale, which must then match the integer scale.
+        if self.outputs[idx].viewport.is_none() {
+            surface.set_buffer_scale((scale_120 / 120) as i32);
+        }
+        if self.verbose {
+            let scale = f64::from(scale_120) / 120.0;
+            match self.outputs[idx].size {
+                (0, 0) => eprintln!("[mpvpaper] scale -> {scale} (before first configure)"),
+                _ => {
+                    let (pw, ph) = self.outputs[idx].buffer_size();
+                    eprintln!("[mpvpaper] scale -> {scale} (buffer {pw}x{ph})");
+                }
+            }
+        }
+        self.apply_output_size(qh, idx);
     }
 
     /// Recompute pause state from manual override + occlusion, and apply it to mpv.
@@ -393,16 +487,35 @@ impl AppState {
         layer.set_exclusive_zone(-1);
         layer.set_size(0, 0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+
+        // With fractional scaling, the compositor sends preferred_scale for this
+        // surface (possibly only after the first configure); until then, start
+        // from the output's integer scale. Any buffer size is valid behind a
+        // viewport, so a provisional guess is harmless.
+        let (viewport, fractional_scale) = match &self.fractional_scaling {
+            Some(fs) => {
+                let surface = layer.wl_surface();
+                let viewport = fs.viewporter.get_viewport(surface, qh, NoEvents);
+                let fractional = fs.manager.get_fractional_scale(
+                    surface,
+                    qh,
+                    FractionalScaleData { surface: surface.clone() },
+                );
+                (Some(viewport), Some(fractional))
+            }
+            None => (None, None),
+        };
         layer.commit();
 
-        let scale = info.scale_factor;
         self.outputs.push(Output {
             wl_output: output,
             layer,
             egl_window: None,
             egl_surface: None,
             size: (0, 0),
-            scale,
+            scale_120: info.scale_factor.max(1) as u32 * 120,
+            viewport,
+            fractional_scale,
             frame_pending: false,
             redraw_needed: false,
             egl_display: self.egl.display,
@@ -420,21 +533,14 @@ impl CompositorHandler for AppState {
         surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        for i in 0..self.outputs.len() {
-            if self.outputs[i].layer.wl_surface() == surface {
-                self.outputs[i].scale = new_factor;
-                surface.set_buffer_scale(new_factor);
-                if let Some(ew) = &self.outputs[i].egl_window {
-                    let (w, h) = self.outputs[i].size;
-                    ew.resize(w as i32 * new_factor, h as i32 * new_factor, 0, 0);
-                }
-                if !self.outputs[i].frame_pending && self.outputs[i].egl_surface.is_some() {
-                    self.render_output(qh, i);
-                } else {
-                    self.outputs[i].redraw_needed = true;
-                }
-                break;
-            }
+        // sctk still reports the integer scale; with fractional scaling active
+        // the preferred_scale event is authoritative and this would fight it.
+        let fractional = self
+            .outputs
+            .iter()
+            .any(|o| o.layer.wl_surface() == surface && o.fractional_scale.is_some());
+        if !fractional {
+            self.set_surface_scale(qh, surface, new_factor.max(1) as u32 * 120);
         }
     }
 
@@ -550,19 +656,22 @@ impl LayerShellHandler for AppState {
         if self.outputs[idx].egl_window.is_none() {
             // First configure: create EGL window + surface
             let wl_surface = layer.wl_surface();
-            let scale = self.outputs[idx].scale;
-            let pw = w as i32 * scale;
-            let ph = h as i32 * scale;
+            let (pw, ph) = self.outputs[idx].buffer_size();
 
             if self.verbose {
-                eprintln!("[mpvpaper] configure new_size=({w},{h}) scale={scale} pw={pw} ph={ph}");
+                let scale = f64::from(self.outputs[idx].scale_120) / 120.0;
+                eprintln!("[mpvpaper] configure new_size=({w},{h}) scale={scale} buffer={pw}x{ph}");
             }
 
-            // Tell the compositor how many buffer pixels map to one logical pixel.
-            // Without this, the compositor defaults to buffer_scale=1 and clips an
-            // oversized buffer (e.g. scale=2 on a fractional-1.25x output → 6144×3456
-            // buffer clipped to 3072×1728 logical = top-left 1/4 of the video).
-            wl_surface.set_buffer_scale(scale);
+            // Tell the compositor how buffer pixels map onto the logical size.
+            // Without this it assumes 1:1 and clips an oversized buffer (e.g. a
+            // 2x buffer on a 1.25x output shows only the top-left of the video).
+            // With a viewport, buffer_scale must stay 1 (a buffer_scale that
+            // doesn't divide the buffer size is a protocol error).
+            match &self.outputs[idx].viewport {
+                Some(viewport) => viewport.set_destination(w as i32, h as i32),
+                None => wl_surface.set_buffer_scale((self.outputs[idx].scale_120 / 120) as i32),
+            }
 
             let egl_window = WlEglSurface::new(wl_surface.id(), pw, ph)
                 .expect("Failed to create WlEglSurface");
@@ -594,18 +703,7 @@ impl LayerShellHandler for AppState {
 
             self.render_output(qh, idx);
         } else {
-            // Resize
-            let scale = self.outputs[idx].scale;
-            let pw = w as i32 * scale;
-            let ph = h as i32 * scale;
-            if let Some(ew) = &self.outputs[idx].egl_window {
-                ew.resize(pw, ph, 0, 0);
-            }
-            if !self.outputs[idx].frame_pending {
-                self.render_output(qh, idx);
-            } else {
-                self.outputs[idx].redraw_needed = true;
-            }
+            self.apply_output_size(qh, idx);
         }
     }
 }
@@ -621,6 +719,58 @@ impl ProvidesRegistryState for AppState {
 // `Dispatch2` impl of its user-data type (sctk's own types, and ours below).
 delegate_dispatch2!(AppState);
 delegate_registry!(AppState);
+
+// ── Fractional scaling (wp_fractional_scale_v1 + wp_viewporter) ──────────────
+// Not wrapped by smithay-client-toolkit; handled via Dispatch2 like the
+// foreign-toplevel protocol below.
+
+struct FractionalScaling {
+    viewporter: WpViewporter,
+    manager: WpFractionalScaleManagerV1,
+}
+
+/// User data for objects whose interfaces define no events.
+struct NoEvents;
+
+impl Dispatch2<WpViewporter, AppState> for NoEvents {
+    fn event(&self, _: &mut AppState, _: &WpViewporter, _: wp_viewporter::Event, _: &Connection, _: &QueueHandle<AppState>) {}
+}
+
+impl Dispatch2<WpViewport, AppState> for NoEvents {
+    fn event(&self, _: &mut AppState, _: &WpViewport, _: wp_viewport::Event, _: &Connection, _: &QueueHandle<AppState>) {}
+}
+
+impl Dispatch2<WpFractionalScaleManagerV1, AppState> for NoEvents {
+    fn event(
+        &self,
+        _: &mut AppState,
+        _: &WpFractionalScaleManagerV1,
+        _: wp_fractional_scale_manager_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<AppState>,
+    ) {
+    }
+}
+
+/// User data for a surface's wp_fractional_scale_v1: which surface it's for.
+struct FractionalScaleData {
+    surface: wl_surface::WlSurface,
+}
+
+impl Dispatch2<WpFractionalScaleV1, AppState> for FractionalScaleData {
+    fn event(
+        &self,
+        state: &mut AppState,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _conn: &Connection,
+        qh: &QueueHandle<AppState>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.set_surface_scale(qh, &self.surface, scale.max(1));
+        }
+    }
+}
 
 // ── zwlr_foreign_toplevel_management (occlusion detection) ────────────────────
 // Not wrapped by smithay-client-toolkit, so handled by hand against the raw
@@ -744,6 +894,17 @@ fn main() -> anyhow::Result<()> {
         .context("compositor does not support wlr-layer-shell (needed to draw a wallpaper; GNOME lacks it)")?;
     let output_state = OutputState::new(&globals, &qh);
     let registry_state = RegistryState::new(&globals);
+    let fractional_scaling = match (
+        globals.bind::<WpViewporter, AppState, _>(&qh, 1..=1, NoEvents),
+        globals.bind::<WpFractionalScaleManagerV1, AppState, _>(&qh, 1..=1, NoEvents),
+    ) {
+        (Ok(viewporter), Ok(manager)) => Some(FractionalScaling { viewporter, manager }),
+        _ => None,
+    };
+    if args.verbose {
+        let mode = if fractional_scaling.is_some() { "fractional" } else { "integer only" };
+        eprintln!("[mpvpaper] scaling: {mode}");
+    }
     let toplevel_manager = globals
         .bind::<ZwlrForeignToplevelManagerV1, AppState, _>(&qh, 1..=3, ToplevelManagerData)
         .ok();
@@ -834,6 +995,7 @@ fn main() -> anyhow::Result<()> {
         output_state,
         compositor,
         layer_shell,
+        fractional_scaling,
         toplevel_manager,
         outputs: Vec::new(),
         monitor: args.output.clone().unwrap_or_default(),
@@ -1006,7 +1168,28 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::mpv_config_lines;
+    use super::{buffer_size, mpv_config_lines};
+
+    #[test]
+    fn buffer_size_integer_scales_are_exact() {
+        assert_eq!(buffer_size((2560, 1440), 120), (2560, 1440));
+        assert_eq!(buffer_size((1280, 720), 240), (2560, 1440));
+    }
+
+    #[test]
+    fn buffer_size_fractional_scales() {
+        // 2880x1800 panel at 1.25x -> 2304x1440 logical
+        assert_eq!(buffer_size((2304, 1440), 150), (2880, 1800));
+        // 1.5x: the protocol's own example, 100x50 -> 150x75
+        assert_eq!(buffer_size((100, 50), 180), (150, 75));
+    }
+
+    #[test]
+    fn buffer_size_rounds_half_away_from_zero() {
+        // 3 * 1.5 = 4.5 -> 5 ; 1 * 1.25 = 1.25 -> 1 ; 3 * 1.25 = 3.75 -> 4
+        assert_eq!(buffer_size((3, 1), 180), (5, 2));
+        assert_eq!(buffer_size((1, 3), 150), (1, 4));
+    }
 
     fn lines(opts: &[&str]) -> Vec<String> {
         let opts: Vec<String> = opts.iter().map(|s| s.to_string()).collect();

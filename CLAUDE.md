@@ -38,6 +38,12 @@ See `DESIGN.md` for the full architecture rationale.
   signals "events queued"; drain them with `mpv.wait_event(0.0)` until `None`.
   `wait_event` returns a failed file's `END_FILE` as `Some(Err(..))`, not `Ok(EndFile)`.
 
+- **Fractional scaling uses `wayland-protocols` directly** (`staging` feature for
+  `wp::fractional_scale`, `wp::viewporter`); sctk 0.21 wraps neither. In fractional mode
+  `buffer_scale` must stay 1: a `buffer_scale` that doesn't divide the buffer size is a
+  protocol error. Interfaces with no events (`WpViewporter`, `WpViewport`, the manager) use
+  the `NoEvents` user-data type. niri sends `preferred_scale` *before* the first configure.
+
 - **calloop `PingSource`**: `type Ret = ()` — the `insert_source` callback returns `()`
   not `Result<PostAction, _>`.
 
