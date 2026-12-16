@@ -158,12 +158,12 @@ fn egl_get_proc_address(_: &(), name: &str) -> *mut c_void {
         .unwrap_or(std::ptr::null_mut())
 }
 
-fn init_egl(display_ptr: *mut c_void) -> EglState {
+fn init_egl(display_ptr: *mut c_void) -> anyhow::Result<EglState> {
     let egl_display = unsafe { egl::API.get_display(display_ptr) }
-        .expect("Failed to get EGL display");
+        .context("no EGL display for this Wayland connection")?;
 
-    egl::API.initialize(egl_display).expect("Failed to initialize EGL");
-    egl::API.bind_api(egl::OPENGL_API).expect("Failed to bind OpenGL API");
+    egl::API.initialize(egl_display).context("initializing EGL")?;
+    egl::API.bind_api(egl::OPENGL_API).context("binding the EGL OpenGL API")?;
 
     let attribs = [
         egl::SURFACE_TYPE,    egl::WINDOW_BIT,
@@ -176,8 +176,8 @@ fn init_egl(display_ptr: *mut c_void) -> EglState {
     ];
     let config = egl::API
         .choose_first_config(egl_display, &attribs)
-        .expect("EGL config query failed")
-        .expect("No suitable EGL config found");
+        .context("querying EGL configs")?
+        .context("no EGL config with 8-bit RGBA and OpenGL support")?;
 
     // Try GL versions from newest to oldest
     let gl_versions = [
@@ -194,14 +194,14 @@ fn init_egl(display_ptr: *mut c_void) -> EglState {
             ];
             egl::API.create_context(egl_display, config, None, &ctx_attribs).ok()
         })
-        .expect("Failed to create any EGL context");
+        .context("could not create an OpenGL 3.0+ EGL context")?;
 
     // Make context current with no surface so mpv can load GL functions
     egl::API
         .make_current(egl_display, None, None, Some(context))
-        .expect("Failed to make EGL context current");
+        .context("making the EGL context current")?;
 
-    EglState { display: egl_display, context, config }
+    Ok(EglState { display: egl_display, context, config })
 }
 
 // ── Per-output state ──────────────────────────────────────────────────────────
@@ -690,16 +690,16 @@ fn main() -> anyhow::Result<()> {
 
     // ── Wayland connection ────────────────────────────────────────────────────
     let conn = Connection::connect_to_env()
-        .expect("Failed to connect to Wayland compositor");
+        .context("connecting to the Wayland compositor (is WAYLAND_DISPLAY set?)")?;
     let (globals, event_queue) = registry_queue_init(&conn)
-        .expect("Failed to enumerate Wayland globals");
+        .context("listing Wayland globals")?;
     let qh: QueueHandle<AppState> = event_queue.handle();
 
     // ── Bind Wayland globals ──────────────────────────────────────────────────
     let compositor = CompositorState::bind(&globals, &qh)
-        .expect("wl_compositor not available");
+        .context("compositor does not provide wl_compositor")?;
     let layer_shell = LayerShell::bind(&globals, &qh)
-        .expect("zwlr_layer_shell_v1 not available — is your compositor wlroots-based?");
+        .context("compositor does not support wlr-layer-shell (needed to draw a wallpaper; GNOME lacks it)")?;
     let output_state = OutputState::new(&globals, &qh);
     let registry_state = RegistryState::new(&globals);
     let toplevel_manager = globals
@@ -714,7 +714,7 @@ fn main() -> anyhow::Result<()> {
     // ── EGL ───────────────────────────────────────────────────────────────────
     // Wayland display pointer is needed for EGL and for the mpv render context
     let display_ptr = conn.display().id().as_ptr() as *mut c_void;
-    let egl = init_egl(display_ptr);
+    let egl = init_egl(display_ptr)?;
 
     // ── Signal handling ───────────────────────────────────────────────────────
     // Block these signals NOW, before libmpv spawns its worker threads. Threads
@@ -730,7 +730,7 @@ fn main() -> anyhow::Result<()> {
         Signal::SIGUSR1,
         Signal::SIGUSR2,
     ])
-    .expect("Failed to block signals");
+    .context("blocking signals for the event loop")?;
 
     // ── mpv ───────────────────────────────────────────────────────────────────
     // Box::leak gives us &'static Mpv so RenderContext<'static> can live in AppState
@@ -782,7 +782,7 @@ fn main() -> anyhow::Result<()> {
                 ctx: (),
             }),
         ])
-        .expect("Failed to create mpv render context");
+        .context("creating the mpv OpenGL render context")?;
 
     let mut event_loop: calloop::EventLoop<AppState> = calloop::EventLoop::try_new()?;
 
@@ -832,8 +832,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     if state.outputs.is_empty() {
-        eprintln!("No matching output found for '{}'", state.monitor);
-        std::process::exit(1);
+        anyhow::bail!(
+            "no output matches '{}' (list them with --show-outputs)",
+            state.monitor
+        );
     }
 
     // ── calloop event loop ────────────────────────────────────────────────────
@@ -863,7 +865,8 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         })
-        .expect("Failed to insert ping source");
+        .map_err(|e| e.error)
+        .context("adding the ping source to the event loop")?;
 
     loop_handle
         .insert_source(mpv_event_source, |_, _, state| {
@@ -899,7 +902,8 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         })
-        .expect("Failed to insert mpv event source");
+        .map_err(|e| e.error)
+        .context("adding the mpv event source to the event loop")?;
 
     loop_handle
         .insert_source(sig_source, |event, _, state| match event.signal() {
@@ -923,7 +927,8 @@ fn main() -> anyhow::Result<()> {
             }
             _ => {}
         })
-        .expect("Failed to insert signal source");
+        .map_err(|e| e.error)
+        .context("adding the signal source to the event loop")?;
 
     WaylandSource::new(conn, eq)
         .insert(loop_handle)
