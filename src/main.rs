@@ -135,7 +135,7 @@ struct EglState {
 fn egl_get_proc_address(_: &(), name: &str) -> *mut c_void {
     egl::API
         .get_proc_address(name)
-        .map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), *mut c_void>(f) })
+        .map(|f| f as *mut c_void)
         .unwrap_or(std::ptr::null_mut())
 }
 
@@ -234,12 +234,12 @@ struct ToplevelState {
 
 // ── App state ─────────────────────────────────────────────────────────────────
 
-#[allow(dead_code)]
 struct AppState {
     registry_state: RegistryState,
     output_state: OutputState,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    #[allow(dead_code, reason = "held so the binding is visibly owned; events arrive via Dispatch")]
     toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
 
     outputs: Vec<Output>,
@@ -326,11 +326,8 @@ impl AppState {
         if monitor.eq_ignore_ascii_case("all") || monitor == "*" {
             return true;
         }
-        let name_match = info.name.as_deref().map_or(false, |n| n == monitor);
-        let desc_match = info
-            .description
-            .as_deref()
-            .map_or(false, |d| d.contains(monitor));
+        let name_match = info.name.as_deref() == Some(monitor);
+        let desc_match = info.description.as_deref().is_some_and(|d| d.contains(monitor));
         name_match || desc_match
     }
 
@@ -634,9 +631,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppState {
                 state.update_pause_state();
             }
             zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
-                let fullscreen = raw
-                    .chunks_exact(4)
-                    .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == 3);
+                // `state` is a wl_array of native-endian u32 State values
+                let fullscreen = raw.as_chunks::<4>().0.iter().any(|&c| {
+                    u32::from_ne_bytes(c) == zwlr_foreign_toplevel_handle_v1::State::Fullscreen as u32
+                });
                 state.toplevels.entry(id).or_default().fullscreen = fullscreen;
             }
             zwlr_foreign_toplevel_handle_v1::Event::Done => {

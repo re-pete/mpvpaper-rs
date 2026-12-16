@@ -68,12 +68,12 @@ let display_ptr = conn.display().id().as_ptr() as *mut c_void;
 ```rust
 fn egl_get_proc_address(_: &(), name: &str) -> *mut c_void {
     egl::API.get_proc_address(name)
-        .map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), *mut c_void>(f) })
+        .map(|f| f as *mut c_void)
         .unwrap_or(std::ptr::null_mut())
 }
 ```
 
-`transmute` is required — Rust does not allow direct cast from function pointer to `*mut c_void`.
+A plain `as` cast from the function pointer works; no `transmute` needed.
 
 ## Runtime control (signals)
 
