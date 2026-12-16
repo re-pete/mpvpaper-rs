@@ -25,8 +25,12 @@ See `DESIGN.md` for the full architecture rationale.
 - **`wayland-egl 0.32`**: `WlEglSurface::new(surface.id(), w, h)` takes `ObjectId`.
   `.ptr() -> *const c_void` for passing to EGL.
 
-- **`smithay-client-toolkit 0.20`**: sctk handles `Dispatch<WlCallback, WlSurface>`
-  automatically when `delegate_compositor!` is used — no manual impl needed.
+- **`smithay-client-toolkit 0.21`**: the per-protocol `delegate_compositor!`/`delegate_output!`/
+  `delegate_layer!` macros are gone. One `delegate_dispatch2!(AppState)` adds a blanket
+  `Dispatch<I, U>` that forwards to `U: Dispatch2<I, AppState>`, i.e. dispatch is keyed on
+  each proxy's *user-data type*. `delegate_registry!` still exists separately.
+  Frame callbacks take `FrameCallbackData(surface)` as user data:
+  `wl_surface.frame(qh, FrameCallbackData(wl_surface.clone()))`.
   `LayerSurface: PartialEq` (safe to compare with `==`).
   `WaylandSurface` trait must be in scope for `.wl_surface()`.
 
@@ -38,12 +42,15 @@ See `DESIGN.md` for the full architecture rationale.
   not `Result<PostAction, _>`.
 
 - **Occlusion detection uses `wayland-protocols-wlr` directly, not sctk**: `smithay-client-toolkit
-  0.20` only wraps `ext_foreign_toplevel_list_v1` (title/app_id/identifier — no state, no
+  0.21` still only wraps `ext_foreign_toplevel_list_v1` (title/app_id/identifier — no state, no
   output association). Fullscreen state and per-output visibility require the older/richer
-  `zwlr_foreign_toplevel_manager_v1`, which sctk doesn't wrap. Bound and dispatched by hand
-  in `main.rs` (`Dispatch<ZwlrForeignToplevelManagerV1, ()>` /
-  `Dispatch<ZwlrForeignToplevelHandleV1, ()>`), including a manual `event_created_child!` for
-  the manager's `toplevel` event (opcode 0, the only new_id-producing event on that interface).
+  `zwlr_foreign_toplevel_manager_v1`, which sctk doesn't wrap. Bound and handled by hand in
+  `main.rs` via `Dispatch2` on local user-data types (`ToplevelManagerData`,
+  `ToplevelHandleData`), so it goes through the same `delegate_dispatch2!` path as sctk's
+  types. Don't add plain `Dispatch<_, ()> for AppState` impls: they currently coexist with the
+  blanket impl only because nothing implements `Dispatch2` for `()`. The manager's
+  `event_created_child` override hands new handles their user data for the `toplevel` event
+  (`EVT_TOPLEVEL_OPCODE`, the only new_id-producing event on that interface).
   Not all compositors implement it — KWin doesn't (`globals.bind(...).ok()` degrades to `None`
   and occlusion detection just never fires; verified live against a KWin session).
 

@@ -19,7 +19,7 @@ media on different outputs. A single instance still accepts `ALL` to mirror acro
 | Concern | Crate |
 |---------|-------|
 | Wayland client | `wayland-client 0.31` (with `system` feature for C libwayland backend) |
-| Layer shell | `smithay-client-toolkit 0.20` (`LayerShell`, `LayerShellHandler`) |
+| Layer shell | `smithay-client-toolkit 0.21` (`LayerShell`, `LayerShellHandler`; `delegate_dispatch2!`) |
 | Event loop | `calloop 0.14` + `calloop-wayland-source 0.4` |
 | EGL window | `wayland-egl 0.32` |
 | EGL context | `khronos-egl 6` (with `static` feature → `egl::API` global, `Surface: Copy`) |

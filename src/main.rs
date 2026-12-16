@@ -14,8 +14,9 @@ use libmpv2::{
     render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType},
 };
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry,
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    delegate_dispatch2, delegate_registry,
+    dispatch2::Dispatch2,
     output::{OutputHandler, OutputInfo, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -27,9 +28,10 @@ use smithay_client_toolkit::{
         },
     },
 };
+use std::sync::Arc;
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle,
-    backend::ObjectId,
+    Connection, Proxy, QueueHandle,
+    backend::{ObjectData, ObjectId},
     globals::registry_queue_init,
     protocol::{wl_output, wl_surface},
 };
@@ -314,7 +316,7 @@ impl AppState {
         }
 
         // Request frame callback so the compositor tells us when to draw next
-        wl_surface.frame(qh, wl_surface.clone());
+        wl_surface.frame(qh, FrameCallbackData(wl_surface.clone()));
         self.outputs[idx].frame_pending = true;
 
         egl::API.swap_buffers(egl_display, egl_surface).expect("swap_buffers failed");
@@ -613,42 +615,55 @@ impl ProvidesRegistryState for AppState {
     registry_handlers![OutputState];
 }
 
-delegate_compositor!(AppState);
-delegate_output!(AppState);
-delegate_layer!(AppState);
+// sctk 0.21: one blanket `Dispatch` impl that forwards every interface to the
+// `Dispatch2` impl of its user-data type (sctk's own types, and ours below).
+delegate_dispatch2!(AppState);
 delegate_registry!(AppState);
 
 // ── zwlr_foreign_toplevel_management (occlusion detection) ────────────────────
-// Not wrapped by smithay-client-toolkit, so dispatched by hand against the raw
-// bindings from wayland-protocols-wlr.
+// Not wrapped by smithay-client-toolkit, so handled by hand against the raw
+// bindings from wayland-protocols-wlr. Like sctk's own types, each proxy's
+// user data implements `Dispatch2`, and `delegate_dispatch2!` routes to it.
 
-impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for AppState {
+/// User data for the manager proxy.
+struct ToplevelManagerData;
+/// User data for each toplevel handle the manager announces.
+struct ToplevelHandleData;
+
+impl Dispatch2<ZwlrForeignToplevelManagerV1, AppState> for ToplevelManagerData {
     fn event(
-        state: &mut Self,
+        &self,
+        state: &mut AppState,
         _proxy: &ZwlrForeignToplevelManagerV1,
         event: zwlr_foreign_toplevel_manager_v1::Event,
-        _data: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<AppState>,
     ) {
         if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
             state.toplevels.insert(toplevel.id(), ToplevelState::default());
         }
     }
 
-    wayland_client::event_created_child!(AppState, ZwlrForeignToplevelManagerV1, [
-        0 => (ZwlrForeignToplevelHandleV1, ()),
-    ]);
+    /// The `toplevel` event (opcode 0, the interface's only new_id event)
+    /// creates a handle; give it its user data.
+    fn event_created_child(opcode: u16, qh: &QueueHandle<AppState>) -> Arc<dyn ObjectData> {
+        match opcode {
+            zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => {
+                qh.make_data::<ZwlrForeignToplevelHandleV1, _>(ToplevelHandleData)
+            }
+            _ => panic!("unexpected child-creating opcode {opcode} on zwlr_foreign_toplevel_manager_v1"),
+        }
+    }
 }
 
-impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppState {
+impl Dispatch2<ZwlrForeignToplevelHandleV1, AppState> for ToplevelHandleData {
     fn event(
-        state: &mut Self,
+        &self,
+        state: &mut AppState,
         proxy: &ZwlrForeignToplevelHandleV1,
         event: zwlr_foreign_toplevel_handle_v1::Event,
-        _data: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<AppState>,
     ) {
         let id = proxy.id();
         match event {
@@ -703,7 +718,7 @@ fn main() -> anyhow::Result<()> {
     let output_state = OutputState::new(&globals, &qh);
     let registry_state = RegistryState::new(&globals);
     let toplevel_manager = globals
-        .bind::<ZwlrForeignToplevelManagerV1, AppState, ()>(&qh, 1..=3, ())
+        .bind::<ZwlrForeignToplevelManagerV1, AppState, _>(&qh, 1..=3, ToplevelManagerData)
         .ok();
     if toplevel_manager.is_none() && args.verbose {
         eprintln!(
