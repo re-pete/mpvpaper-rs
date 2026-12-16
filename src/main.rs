@@ -43,9 +43,13 @@ struct Args {
     /// Output name to use (e.g. DP-1, HDMI-A-1, ALL)
     output: String,
 
-    /// Video, image, or URL to display (omit when using --show-outputs)
-    #[arg(required_unless_present = "show_outputs")]
+    /// Video, image, or URL to display (omit when using --playlist or --show-outputs)
+    #[arg(required_unless_present_any = ["playlist", "show_outputs"])]
     video: Option<String>,
+
+    /// Play an mpv playlist file instead of a single video
+    #[arg(long, value_name = "FILE", conflicts_with = "video")]
+    playlist: Option<String>,
 
     /// Forward options to mpv (quote the whole string: -o "loop no-audio")
     #[arg(short = 'o', long)]
@@ -770,11 +774,11 @@ fn main() -> anyhow::Result<()> {
         .map_err(|e| e.error)?;
 
     // Load media
-    let video = args.video.as_deref().unwrap();
-    if let Some(playlist) = video.strip_prefix("--playlist=") {
-        mpv.command("loadlist", &[playlist, "replace"])?;
-    } else {
-        mpv.command("loadfile", &[video, "replace"])?;
+    // clap guarantees exactly one of these is set once --show-outputs is ruled out
+    match (&args.playlist, &args.video) {
+        (Some(playlist), _) => mpv.command("loadlist", &[playlist, "replace"])?,
+        (None, Some(video)) => mpv.command("loadfile", &[video, "replace"])?,
+        (None, None) => unreachable!("clap requires a video or --playlist"),
     }
 
     // Run until the compositor closes all surfaces or mpv shuts down

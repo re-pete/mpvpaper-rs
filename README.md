@@ -32,12 +32,13 @@ mpvpaper-rs [OPTIONS] <OUTPUT> <MEDIA>
 | Argument | Description |
 |----------|-------------|
 | `<OUTPUT>` | Wayland output name (`DP-2`, `HDMI-A-1`, `ALL`) |
-| `<MEDIA>` | Video, image, URL, or `--playlist=/path/to/playlist` |
+| `<MEDIA>` | Video, image, or URL (omit when using `--playlist`) |
 
 **Options:**
 
 | Flag | Description |
 |------|-------------|
+| `--playlist <FILE>` | Play an mpv playlist file instead of `<MEDIA>` |
 | `-o, --mpv-options <OPTS>` | Options forwarded to mpv (quoted string) |
 | `-l, --layer <LAYER>` | Shell layer: `background` (default), `bottom`, `top`, `overlay` |
 | `-d, --show-outputs` | List available outputs and exit |
