@@ -1,5 +1,7 @@
 # mpvpaper-rs
 
+[![CI](https://github.com/re-pete/mpvpaper-rs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/re-pete/mpvpaper-rs/actions/workflows/ci.yml)
+
 Rust rewrite of [mpvpaper](https://github.com/GhostNaN/mpvpaper) — a video and image wallpaper player for Wayland
 compositors that implement wlr-layer-shell (Sway, Hyprland, niri, KWin, etc.; not GNOME). Uses mpv for playback, EGL for rendering, and
 `zwlr_layer_shell_v1` for the wallpaper layer surface.
