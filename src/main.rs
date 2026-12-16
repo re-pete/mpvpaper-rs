@@ -194,6 +194,26 @@ struct Output {
     scale: i32,
     frame_pending: bool,
     redraw_needed: bool,
+    /// Kept so `Drop` can destroy `egl_surface` without access to `AppState`.
+    egl_display: egl::Display,
+}
+
+impl Drop for Output {
+    /// Destroy the EGL surface *before* the fields drop: `egl_window` (the
+    /// native window it draws into) and `layer` (the wl_surface under that) go
+    /// right after this returns, and an EGL surface must not outlive them.
+    fn drop(&mut self) {
+        let Some(surface) = self.egl_surface.take() else { return };
+        // A surface that is still current is only marked for deletion, and
+        // would keep pointing at the freed native window. Unbind it first,
+        // keeping the context current surfaceless (as at startup in init_egl).
+        if egl::API.get_current_surface(egl::DRAW) == Some(surface) {
+            egl::API
+                .make_current(self.egl_display, None, None, egl::API.get_current_context())
+                .ok();
+        }
+        egl::API.destroy_surface(self.egl_display, surface).ok();
+    }
 }
 
 // ── Fullscreen occlusion tracking ────────────────────────────────────────────
@@ -345,6 +365,7 @@ impl AppState {
             scale,
             frame_pending: false,
             redraw_needed: false,
+            egl_display: self.egl.display,
         });
     }
 }
