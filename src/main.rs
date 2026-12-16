@@ -247,8 +247,9 @@ impl Drop for Output {
 // this is a coarse proxy for "nothing is visible," not true pixel occlusion
 // (Wayland exposes no window stacking/geometry/transparency to clients).
 
-#[derive(Default)]
 struct ToplevelState {
+    /// Kept so the handle can be destroyed if the manager is finished.
+    handle: ZwlrForeignToplevelHandleV1,
     fullscreen: bool,
     outputs: HashSet<ObjectId>,
 }
@@ -260,7 +261,8 @@ struct AppState {
     output_state: OutputState,
     compositor: CompositorState,
     layer_shell: LayerShell,
-    #[allow(dead_code, reason = "held so the binding is visibly owned; events arrive via Dispatch")]
+    /// None if the compositor lacks the protocol or has sent `finished`.
+    #[allow(dead_code, reason = "held so the binding is visibly owned; events arrive via Dispatch2")]
     toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
 
     outputs: Vec<Output>,
@@ -639,8 +641,29 @@ impl Dispatch2<ZwlrForeignToplevelManagerV1, AppState> for ToplevelManagerData {
         _conn: &Connection,
         _qh: &QueueHandle<AppState>,
     ) {
-        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
-            state.toplevels.insert(toplevel.id(), ToplevelState::default());
+        match event {
+            zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
+                let entry = ToplevelState {
+                    handle: toplevel.clone(),
+                    fullscreen: false,
+                    outputs: HashSet::new(),
+                };
+                state.toplevels.insert(toplevel.id(), entry);
+            }
+            // Destructor event: the compositor has withdrawn the protocol (the
+            // manager object is already gone). Free the handles and forget their
+            // state, so a pause caused by a fullscreen window can't outlive it.
+            zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                if state.verbose {
+                    eprintln!("[mpvpaper] compositor finished foreign-toplevel; occlusion detection off");
+                }
+                state.toplevel_manager = None;
+                for (_, toplevel) in state.toplevels.drain() {
+                    toplevel.handle.destroy();
+                }
+                state.update_pause_state();
+            }
+            _ => {}
         }
     }
 
@@ -668,7 +691,9 @@ impl Dispatch2<ZwlrForeignToplevelHandleV1, AppState> for ToplevelHandleData {
         let id = proxy.id();
         match event {
             zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
-                state.toplevels.entry(id).or_default().outputs.insert(output.id());
+                if let Some(t) = state.toplevels.get_mut(&id) {
+                    t.outputs.insert(output.id());
+                }
             }
             zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
                 if let Some(t) = state.toplevels.get_mut(&id) {
@@ -680,7 +705,9 @@ impl Dispatch2<ZwlrForeignToplevelHandleV1, AppState> for ToplevelHandleData {
                 let fullscreen = raw.as_chunks::<4>().0.iter().any(|&c| {
                     u32::from_ne_bytes(c) == zwlr_foreign_toplevel_handle_v1::State::Fullscreen as u32
                 });
-                state.toplevels.entry(id).or_default().fullscreen = fullscreen;
+                if let Some(t) = state.toplevels.get_mut(&id) {
+                    t.fullscreen = fullscreen;
+                }
             }
             // output_enter/output_leave/state arrive as a batch ended by `done`;
             // acting on each one alone could briefly see a half-applied change

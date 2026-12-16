@@ -67,7 +67,7 @@ AppState
 ├── layer_shell:        LayerShell         (zwlr_layer_shell_v1)
 ├── toplevel_manager:    Option<ZwlrForeignToplevelManagerV1>  (None if unsupported)
 ├── outputs:            Vec<Output>        (one per matched monitor)
-├── toplevels:           HashMap<ObjectId, ToplevelState>      (fullscreen + outputs)
+├── toplevels:           HashMap<ObjectId, ToplevelState>      (handle + fullscreen + outputs)
 ├── occlusion_enabled:  bool               (toggled by SIGUSR2)
 ├── user_paused:        bool               (toggled by SIGUSR1)
 ├── egl:                EglState           (display, context, config — all Copy)
@@ -85,6 +85,7 @@ Output
 └── redraw_needed:  bool               (mpv produced a frame while we were waiting)
 
 ToplevelState
+├── handle:     ZwlrForeignToplevelHandleV1  (destroyed if the manager finishes)
 ├── fullscreen: bool
 └── outputs:    HashSet<ObjectId>      (wl_output ids this toplevel is visible on)
 ```
@@ -116,6 +117,8 @@ failed to play.
 zwlr_foreign_toplevel_manager_v1
   └─ toplevel state/output_enter/output_leave
                         →  update toplevels map only
+  └─ manager finished   →  drop the manager, destroy every handle, clear the map,
+                           update_pause_state() (detection is off from then on)
   └─ toplevel done/closed
                         →  update_pause_state() (pauses mpv only when every tracked
                            output is occluded; calls mpv only when the value flips)
