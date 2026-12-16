@@ -5,7 +5,7 @@ See `DESIGN.md` for the full architecture rationale.
 
 ## Key crate facts (verified against source)
 
-- **`libmpv2 6` + `render` feature**: `Mpv::with_initializer(|init| ...)` for setup;
+- **`libmpv2 7` + `render` feature**: `Mpv::with_initializer(|init| ...)` for setup;
   `mpv.create_render_context(vec![...])` for the GL render context.
   `load_config` is on `MpvInitializer` (inside the closure), NOT on `Mpv`.
 

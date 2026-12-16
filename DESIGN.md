@@ -23,7 +23,7 @@ media on different outputs. A single instance still accepts `ALL` to mirror acro
 | Event loop | `calloop 0.14` + `calloop-wayland-source 0.4` |
 | EGL window | `wayland-egl 0.32` |
 | EGL context | `khronos-egl 6` (with `static` feature → `egl::API` global, `Surface: Copy`) |
-| mpv render | `libmpv2 6` (with `render` feature) |
+| mpv render | `libmpv2 7` (with `render` feature) |
 | CLI | `clap 4` |
 
 ### Key design decisions
