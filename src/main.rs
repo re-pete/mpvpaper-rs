@@ -61,9 +61,9 @@ struct Args {
     #[arg(short = 'o', long, value_name = "OPTS", allow_hyphen_values = true)]
     mpv_options: Vec<String>,
 
-    /// Shell layer to use
-    #[arg(short = 'l', long, default_value = "background")]
-    layer: String,
+    /// Shell layer to draw on
+    #[arg(short = 'l', long, value_enum, ignore_case = true, default_value_t = LayerArg::Background)]
+    layer: LayerArg,
 
     /// List available outputs and exit
     #[arg(short = 'd', long)]
@@ -72,6 +72,25 @@ struct Args {
     /// Enable verbose output
     #[arg(short = 'v', long)]
     verbose: bool,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum LayerArg {
+    Background,
+    Bottom,
+    Top,
+    Overlay,
+}
+
+impl From<LayerArg> for Layer {
+    fn from(layer: LayerArg) -> Self {
+        match layer {
+            LayerArg::Background => Layer::Background,
+            LayerArg::Bottom => Layer::Bottom,
+            LayerArg::Top => Layer::Top,
+            LayerArg::Overlay => Layer::Overlay,
+        }
+    }
 }
 
 // ── mpv option forwarding ─────────────────────────────────────────────────────
@@ -765,18 +784,6 @@ fn main() -> anyhow::Result<()> {
         ])
         .expect("Failed to create mpv render context");
 
-    // ── Surface layer ─────────────────────────────────────────────────────────
-    let surface_layer = match args.layer.to_lowercase().as_str() {
-        "top"        => Layer::Top,
-        "bottom"     => Layer::Bottom,
-        "overlay"    => Layer::Overlay,
-        "background" => Layer::Background,
-        other => {
-            eprintln!("Unknown layer '{other}', defaulting to background");
-            Layer::Background
-        }
-    };
-
     let mut event_loop: calloop::EventLoop<AppState> = calloop::EventLoop::try_new()?;
 
     // ── Build app state ───────────────────────────────────────────────────────
@@ -788,7 +795,7 @@ fn main() -> anyhow::Result<()> {
         toplevel_manager,
         outputs: Vec::new(),
         monitor: args.output.clone().unwrap_or_default(),
-        surface_layer,
+        surface_layer: args.layer.into(),
         show_outputs: args.show_outputs,
         verbose: args.verbose,
         toplevels: HashMap::new(),
